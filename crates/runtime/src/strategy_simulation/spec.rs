@@ -1279,6 +1279,7 @@ mod tests {
     #[test]
     fn accepts_venue_time_with_explicit_fees() {
         for instrument in [
+            "PHOENIX.SOLUSDCP",
             "POLYMARKET.BTC-UPDOWN-5M-1796977800_UP_6C76E172",
             "TRAVIX.BTCUSDCP",
             "UPBIT.BTCKRW",

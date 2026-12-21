@@ -131,6 +131,10 @@ pub fn build_worker_live_venue(
                 rules,
             ))
         }
+        VenueConfig::Phoenix(venue) => {
+            let (live, order_rules) = crate::phoenix::build_phoenix_live_venue(config)?;
+            Ok((live, crate::phoenix::phoenix_shutdown_grace(venue), order_rules))
+        }
         VenueConfig::Qfex(venue) => {
             let (live, order_rules) = crate::qfex::build_qfex_live_venue(config)?;
             Ok((live, crate::qfex::qfex_shutdown_grace(venue), order_rules))

@@ -619,6 +619,7 @@ pub(super) fn live_runtime(
             | VenueConfig::Kraken(_)
             | VenueConfig::Lighter(_)
             | VenueConfig::Okx(_)
+            | VenueConfig::Phoenix(_)
             | VenueConfig::Based(_)
             | VenueConfig::Binance(_)
             | VenueConfig::Bitget(_)
@@ -818,6 +819,11 @@ fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
                     .push(venue);
                 format!("ondo:api:{}", account.fingerprint())
             }
+            VenueConfig::Phoenix(_) => {
+                let authority = crate::phoenix::phoenix_authority(venue)
+                    .map_err(|error| CliError::Live(format!("Phoenix: {error}")))?;
+                format!("solana:{authority}")
+            }
             VenueConfig::Qfex(qfex) => {
                 let creds = crate::qfex::qfex_credentials(qfex)
                     .map_err(|error| CliError::Live(format!("QFEX: {error}")))?;
@@ -925,6 +931,9 @@ fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
                             "account_id"
                         }
                         VenueConfig::Qfex(qfex) => qfex.api_key_env(),
+                        VenueConfig::Phoenix(phoenix) if phoenix.keypair_path.is_some() => {
+                            "keypair_path"
+                        }
                         VenueConfig::Kalshi(_) if address.starts_with("kalshi:subaccount:") => {
                             "subaccount"
                         }
