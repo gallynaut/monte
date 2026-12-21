@@ -8008,3 +8008,29 @@ fn empty_batch_retries_rolled_back_and_rate_limited_cancels() {
         assert_eq!(cycle.action_records.len(), 1);
     }
 }
+
+#[cfg(feature = "profiling")]
+#[test]
+fn empty_batch_skips_order_processing_after_submit_backoff() {
+    let (runner, ids) = runner_with_two_resting_quotes(true);
+    let mut engine = runner.engine;
+    let id = &ids[0];
+    let event = OrderEvent::Rejected {
+        timestamp: 7,
+        internal_order_id: id.clone(),
+        reason: RejectReason::RateLimited("wait".into()),
+        transaction_hash: None,
+    };
+    let order = engine.order_manager.live_order(id).unwrap();
+    engine
+        .rate_limit_backoff
+        .record_event(&event, order, 7, false);
+    let due = engine.rate_limit_backoff.next_deadline_ns().unwrap();
+    unchanged_batch_cycle(&mut engine, due);
+
+    engine.set_profiling_enabled(true);
+    let cycle = unchanged_batch_cycle(&mut engine, due + 1);
+    assert!(cycle.order_requests.is_empty());
+    assert_eq!(engine.profile.collect_cycle.count, 1);
+    assert_eq!(engine.profile.order_manager_apply_intents.count, 0);
+}

@@ -1300,12 +1300,14 @@ impl StrategyEngine {
             intents
         };
         // An empty batch can still retry a rolled-back cancel or release a
-        // deferred cancel. Without either policy active, only retention
-        // cleanup remains. Keep it on the same timestamp as apply_intents.
+        // deferred cancel. Backoff history alone needs no processing here.
+        // Keep retention cleanup on the same timestamp as apply_intents.
         if order_intents.is_empty()
             && matches!(signal_notifications, CycleNotifications::Omit(_))
             && self.cancel_recovery.is_empty()
-            && self.rate_limit_backoff.is_empty()
+            && !self
+                .rate_limit_backoff
+                .has_owed_cancels_due(timestamp, &self.order_manager)
         {
             self.order_manager.prune_ended_unfilled(timestamp);
             let cycle = StrategyEngineCycle {
