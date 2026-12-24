@@ -63,6 +63,12 @@ definition is written into every segment's Avro `market_definition` header.
   a resting Quoter order and trigger a simulated fill without a trade print.
   Cross-check passive results against print-only fills or live tests.
 
+Replay seeds the opening book only from the same `asset_id`. Simulation
+reads the lot grid from segments in the requested interval and rejects
+intervals with conflicting market definitions. Split such runs at the
+relisting. Before publishing staged Phoenix backfills, the CLI checks
+each destination partition for overlapping segment windows.
+
 ## Live Recorder
 
 ::: warning Watch out
@@ -160,6 +166,10 @@ Set `PHOENIX_REQUIRE_VERIFIED_BOOK=true` to fail on either condition (including
 on the previous day when its closing image is needed to seed an opening
 window). The old `PHOENIX_ALLOW_UNVERIFIED_BOOK` setting is ignored. Schema,
 SHA-256, byte count, and row count checks remain mandatory.
+
+The Python backfill command checks the resolved listings and verification
+policy before resuming a staged window. Choose a fresh `--staging-root` if
+either changes or if the staged files predate this check.
 
 Backfill retries are idempotent: each backfill segment records its run window
 in the Avro header. Re-running a completed window is a no-op, and retrying an

@@ -238,6 +238,16 @@ impl SolanaRpcClient {
         signatures: &[Signature],
         search_history: bool,
     ) -> Result<Vec<Option<SignatureStatus>>> {
+        self.signature_statuses_at(signatures, search_history)
+            .await
+            .map(|(_, statuses)| statuses)
+    }
+
+    pub(crate) async fn signature_statuses_at(
+        &self,
+        signatures: &[Signature],
+        search_history: bool,
+    ) -> Result<(u64, Vec<Option<SignatureStatus>>)> {
         let encoded: Vec<String> = signatures.iter().map(ToString::to_string).collect();
         let result: WithContext<Vec<Option<Value>>> = self
             .call(
@@ -252,7 +262,7 @@ impl SolanaRpcClient {
                 signatures.len()
             )));
         }
-        result
+        let statuses = result
             .value
             .into_iter()
             .map(|status| {
@@ -269,7 +279,25 @@ impl SolanaRpcClient {
                     .map(Some)
                     .map_err(|err| SolanaError::Decode(format!("getSignatureStatuses: {err}")))
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        Ok((result.context.slot, statuses))
+    }
+
+    /// Read both values from one confirmed bank, even behind a load balancer.
+    pub(crate) async fn confirmed_height_and_slot(&self) -> Result<(u64, u64)> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct EpochInfo {
+            block_height: u64,
+            absolute_slot: u64,
+        }
+        let info: EpochInfo = self
+            .call(
+                "getEpochInfo",
+                json!([{"commitment": Commitment::Confirmed}]),
+            )
+            .await?;
+        Ok((info.block_height, info.absolute_slot))
     }
 
     pub async fn get_account_info(

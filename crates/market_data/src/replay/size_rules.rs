@@ -57,6 +57,45 @@ pub fn recorded_size_rules(
         .map(Some)
 }
 
+/// Phoenix symbols may be relisted with a different lot grid. A simulation
+/// uses one set of rules and must stay within one listing.
+pub fn recorded_phoenix_size_rules(
+    market_data_root: &Path,
+    instrument: &str,
+    start: u64,
+    end: u64,
+) -> Result<Option<RecordedSizeRules>> {
+    use super::recorded_markets::market_dir_name;
+    use crate::avro_files::{discover_avro_files, parse_avro_file_name};
+    let root = market_data_root.join("phoenix/events");
+    let Some(dir) = market_dir_name(&root, instrument)? else {
+        return Ok(None);
+    };
+    let (start, end) = (i64::try_from(start)?, i64::try_from(end)?);
+    let mut selected = None;
+    for path in discover_avro_files(&root.join(dir), start, end)? {
+        let window = parse_avro_file_name(&path).context("invalid Phoenix segment name")?;
+        if window.start_ns >= end || window.stop_ns.is_some_and(|stop| stop <= start) {
+            continue;
+        }
+        let definition = super::phoenix::definition(&path)?;
+        anyhow::ensure!(
+            definition.instrument == instrument,
+            "wrong instrument in {}",
+            path.display()
+        );
+        anyhow::ensure!(
+            selected.as_ref().is_none_or(|prior| prior == &definition),
+            "{instrument} market definition changed during replay at {}",
+            path.display()
+        );
+        selected = Some(definition);
+    }
+    selected
+        .map(|definition| phoenix_rules(&serde_json::to_value(definition)?))
+        .transpose()
+}
+
 /// Native trading rules carried in a Kraken Futures segment header.
 /// Older recordings predate Maker Protection metadata.
 pub fn recorded_kraken_futures_definition(

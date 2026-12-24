@@ -83,6 +83,8 @@ const LAMPORTS_PER_SOL: f64 = 1e9;
 
 /// A live Phoenix order-entry session on one instrument.
 pub struct PhoenixLiveConfig {
+    /// Markets on this trader that the same strategy will sweep next.
+    pub pending_markets: Vec<(InstrumentId, Option<u32>)>,
     /// Reads, status polls, and the primary send.
     pub rpc_url: String,
     /// Extra endpoints each transaction is also sent to.
@@ -142,7 +144,14 @@ pub(crate) fn connect_with_limits(
     config: PhoenixLiveConfig,
     limits: RecoveryLimits,
 ) -> Result<(WorkerVenue, PhoenixStartupInfo), ExecutionError> {
-    let (command_tx, commands) = mpsc::channel::<WorkerCommand>(COMMAND_CAPACITY);
+    connect_with_queue(config, limits, mpsc::channel(COMMAND_CAPACITY))
+}
+
+fn connect_with_queue(
+    config: PhoenixLiveConfig,
+    limits: RecoveryLimits,
+    (command_tx, commands): (mpsc::Sender<WorkerCommand>, mpsc::Receiver<WorkerCommand>),
+) -> Result<(WorkerVenue, PhoenixStartupInfo), ExecutionError> {
     spawn_session_with(
         VENUE,
         "phoenix-oe",
@@ -366,7 +375,15 @@ fn startup(
         .taker_fee_bps
         .unwrap_or(market.taker_fee * 10_000.0 * state.snapshot.taker_fee_override_multiplier);
     let (cancelled_at_startup, cancelled_at, swept) = {
+        let pending_symbols = config
+            .pending_markets
+            .iter()
+            .map(|(instrument, asset)| {
+                find_market(&trading, instrument, *asset).map(|m| m.symbol.as_str())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let mut resting = StartupOrders {
+            pending_symbols,
             runtime,
             http: &http,
             rest_url: &config.rest_url,
@@ -426,7 +443,9 @@ fn startup(
         taker_fee_bps,
     };
     let session = Session {
-        sender,
+        http,
+        rest_url: config.rest_url,
+        sender: std::sync::Arc::new(sender),
         tracker,
         commands,
         output,

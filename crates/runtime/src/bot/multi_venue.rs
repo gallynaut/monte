@@ -557,6 +557,13 @@ impl LiveVenue for MultiLiveVenue {
         &mut self,
         unresolved: Option<&BTreeSet<InstrumentId>>,
     ) -> Result<Option<String>, CliError> {
+        // A slow placement confirmation on one market must not delay
+        // the start of another worker's final sweep.
+        for slot in self.venues_mut() {
+            if let LiveVenueSlot::Worker(venue) = slot {
+                venue.inner_mut().request_verified_shutdown();
+            }
+        }
         let mut swept = Vec::new();
         let mut errors = Vec::new();
         for venue in &mut self.venues {
@@ -594,7 +601,7 @@ pub(super) fn live_runtime(
     let mut starting_positions = BTreeMap::new();
     let mut order_rules = BTreeMap::new();
     let mut shutdown_grace = Duration::ZERO;
-    for venue_config in &config.venues {
+    for (index, venue_config) in config.venues.iter().enumerate() {
         let instrument = venue_config
             .instrument()
             .cloned()
@@ -632,7 +639,8 @@ pub(super) fn live_runtime(
             | VenueConfig::Kalshi(_)
             | VenueConfig::Univ3(_)
             | VenueConfig::Univ4(_) => {
-                let (venue, grace, rules) = build_worker_live_venue(venue_config)?;
+                let (venue, grace, rules) =
+                    build_worker_live_venue(venue_config, &config.venues[index + 1..])?;
                 (LiveVenueSlot::Worker(Box::new(venue)), rules, grace, None)
             }
         };

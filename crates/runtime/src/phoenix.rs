@@ -140,6 +140,7 @@ pub(crate) fn take_starting_position(venue: &PhoenixVenueConfig) -> Result<f64, 
 /// Connect to Phoenix and start the order-entry worker thread.
 pub fn build_phoenix_live_venue(
     venue_config: &VenueConfig,
+    remaining: &[VenueConfig],
 ) -> Result<(WorkerLiveExecutionVenue, OrderSizeRules), RuntimeBuildError> {
     let venue = phoenix_venue_config(venue_config)?;
     STARTING_POSITION.set(None);
@@ -155,7 +156,23 @@ pub fn build_phoenix_live_venue(
         .clone()
         .ok_or(RuntimeBuildError::MissingField("venue.rpc_url"))?;
     let signer = phoenix_signer(venue_config).map_err(venue_error)?;
-    let program_id = program_id(venue).map_err(venue_error)?;
+    // Only defer another market's sweep to a later worker on this trader.
+    let mut pending_markets = Vec::new();
+    let program = program_id(venue).map_err(venue_error)?;
+    for config in remaining {
+        let Some(other) = config.as_phoenix() else {
+            continue;
+        };
+        if other.trader_pda_index == venue.trader_pda_index
+            && other.subaccount_index == venue.subaccount_index
+            && program_id(other).map_err(venue_error)? == program
+            && phoenix_rest_url(other) == phoenix_rest_url(venue)
+            && phoenix_signer(config).map_err(venue_error)?.pubkey() == signer.pubkey()
+            && let Some(id) = &other.instrument
+        {
+            pending_markets.push((id.clone(), other.asset_id));
+        }
+    }
     crate::wallet_lock::claim_solana_wallet(&signer.pubkey().to_string())?;
 
     let (live, info) = connect_phoenix_live_venue(PhoenixLiveConfig {
@@ -169,7 +186,8 @@ pub fn build_phoenix_live_venue(
         signer,
         instrument,
         asset_id: venue.asset_id,
-        program_id,
+        program_id: program,
+        pending_markets,
         trader_pda_index: venue.trader_pda_index,
         subaccount_index: venue.subaccount_index,
         compute_unit_limit: venue.compute_unit_limit(),

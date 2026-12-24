@@ -575,7 +575,47 @@ fn backfill_config(history_dir: &Path, md_root: &Path) -> BackfillConfig {
         segment_duration: Duration::from_secs(900),
         codec: Codec::Null,
         require_verified_book: false,
+        staging: false,
     }
+}
+
+#[tokio::test]
+async fn staging_reuses_only_the_same_listings_and_verification_policy() {
+    let history = temp_dir("staging_history");
+    let output = temp_dir("staging");
+    let t = MIDNIGHT_S + 100;
+    write_history(
+        &history,
+        &[
+            listing(SOL, "SOL", MIDNIGHT_S - 86_400, None),
+            listing(BTC, "BTC", MIDNIGHT_S - 86_400, None),
+        ],
+        &[row(SOL, 101, t)],
+        &[row(SOL, 100, t), row(BTC, 100, t)],
+    );
+    let mut config = window(&history, &output, &[("SOL", None)], t - 10, t + 10);
+    config.staging = true;
+    assert_eq!(run_backfill(&config).await.unwrap().markets_written, 1);
+    assert_eq!(run_backfill(&config).await.unwrap().markets_written, 0);
+    config.require_verified_book = true;
+    assert!(
+        run_backfill(&config)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("verification policy")
+    );
+    config.require_verified_book = false;
+    config.markets[0].symbol = "BTC".into();
+    assert!(
+        run_backfill(&config)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("staging markets")
+    );
+    fs::remove_dir_all(history).unwrap();
+    fs::remove_dir_all(output).unwrap();
 }
 
 #[tokio::test]
@@ -1128,6 +1168,30 @@ async fn a_window_after_midnight_opens_on_the_previous_days_book() {
         opening,
         packets(&spanning, "PHOENIX.SOLUSDCP", MIDNIGHT_S, end_s)
     );
+    // A partial hour already supplies the seed. Yesterday is irrelevant.
+    fs::write(history.join("manifests/book/2026-12-16.json"), b"invalid").unwrap();
+    let today = temp_dir("partial_hour");
+    run_backfill(&window(
+        &history,
+        &today,
+        &sol,
+        MIDNIGHT_S + 650,
+        MIDNIGHT_S + 700,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        book_ticks(
+            &packets(
+                &today,
+                "PHOENIX.SOLUSDCP",
+                MIDNIGHT_S + 650,
+                MIDNIGHT_S + 700
+            )[0]
+        ),
+        Some(800)
+    );
+    fs::remove_dir_all(today).unwrap();
     fs::remove_dir_all(&history).unwrap();
 
     // With no earlier image to open on, the run says so.
@@ -1152,12 +1216,13 @@ async fn a_closed_listing_stops_at_its_close_and_never_enters_its_successor() {
     let history = temp_dir("closure");
     let (closed_s, relisted_s) = (MIDNIGHT_S + 200, MIDNIGHT_S + 400);
     let (start_s, end_s) = (MIDNIGHT_S, MIDNIGHT_S + 1_200);
+    let mut first = listing(SOL, "SOL", MIDNIGHT_S - 86_400, Some(closed_s));
+    first["base_lot_decimals"] = json!(2);
+    first["tick_size_quote_lots"] = json!(10);
+    first["size_increment"] = json!("0.01");
     write_history(
         &history,
-        &[
-            listing(SOL, "SOL", MIDNIGHT_S - 86_400, Some(closed_s)),
-            listing(BTC, "SOL", relisted_s, None),
-        ],
+        &[first, listing(BTC, "SOL", relisted_s, None)],
         &[row(OTHER, 90, start_s + 1), row(OTHER, 2_000, end_s - 1)],
         &[
             row(SOL, 100, start_s + 30),
@@ -1204,6 +1269,25 @@ async fn a_closed_listing_stops_at_its_close_and_never_enters_its_successor() {
         "{books:?}"
     );
     assert!(books.iter().any(|&(second, _)| second >= 410));
+    let successor = packets(&pinned, "PHOENIX.SOLUSDCP", relisted_s, end_s);
+    assert_eq!(book_ticks(&successor[0]), Some(1_100));
+    let sizes = |start: i64, end: i64| {
+        monte_market_data::replay::recorded_phoenix_size_rules(
+            &pinned,
+            "PHOENIX.SOLUSDCP",
+            (start * SECOND) as u64,
+            (end * SECOND) as u64,
+        )
+    };
+    assert_eq!(
+        sizes(start_s, relisted_s).unwrap().unwrap().size_units,
+        Some(100.0)
+    );
+    assert_eq!(
+        sizes(relisted_s, end_s).unwrap().unwrap().size_units,
+        Some(0.1)
+    );
+    assert!(sizes(start_s, end_s).is_err());
     for dir in [history, unpinned, pinned] {
         fs::remove_dir_all(dir).unwrap();
     }

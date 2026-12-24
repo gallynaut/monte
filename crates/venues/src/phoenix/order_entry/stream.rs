@@ -51,6 +51,8 @@ impl MakerRow {
 #[derive(Default)]
 struct MakerRows {
     rows: Vec<MakerRow>,
+    /// These orders already accounted for their fills via sizeRemainingLots.
+    reported: HashSet<u64>,
     /// A delta, whose `tradeHistory` may show a fill its rows show only
     /// later; a snapshot carries none, and the delta it replaced is lost.
     delta: bool,
@@ -188,6 +190,9 @@ impl Tracker {
         now: Timestamp,
         events: &mut Vec<VenueEvent>,
     ) -> Result<(), String> {
+        let gap = self
+            .sequence
+            .is_none_or(|seen| sub.sequence > seen.saturating_add(1));
         self.fallback_lots.clear();
         let symbol = self.rules.symbol.clone();
         let rows: Vec<&OrderRow> = sub.orders_in(&symbol).collect();
@@ -197,7 +202,7 @@ impl Tracker {
                 &row.order_sequence_number,
                 "orderSequenceNumber",
             )?);
-            self.apply_row(row, now, &mut MakerRows::default(), events)?;
+            self.apply_row(row, now, &mut MakerRows::default(), gap, events)?;
         }
         self.venue_position = sub.position_lots(&symbol)?;
         let mut gone: Vec<u64> = self
@@ -215,12 +220,10 @@ impl Tracker {
             .values()
             .filter(|order| order.state == State::Placing && order.placed_by.is_some());
         let first = placing.next();
-        let can_offset = first.is_some_and(|first| placing.any(|other| other.side != first.side));
+        let can_offset =
+            first.is_some_and(|first| placing.any(|other| other.ledger.side != first.ledger.side));
         // Even a flat position can hide offsetting fills of placements that
         // never rested. After a gap a nonzero change also lacks fill prices.
-        let gap = self
-            .sequence
-            .is_none_or(|seen| sub.sequence > seen.saturating_add(1));
         if gone.len() > 1
             || (!gone.is_empty() && first.is_some())
             || (gap
@@ -268,7 +271,7 @@ impl Tracker {
             if row.change == Some(Change::Closed) {
                 closed.push(row);
             } else {
-                self.apply_row(row, now, &mut makers, events)?;
+                self.apply_row(row, now, &mut makers, false, events)?;
             }
         }
         if let Some(position) = sub
@@ -425,6 +428,7 @@ impl Tracker {
         row: &OrderRow,
         seq: u64,
         now: Timestamp,
+        gap: bool,
         events: &mut Vec<VenueEvent>,
     ) -> Result<Option<InternalOrderId>, String> {
         if let Some(id) = self.by_seq.get(&seq) {
@@ -432,9 +436,20 @@ impl Tracker {
         }
         let price = parse_u64(&row.price_ticks, "priceTicks")?;
         let initial = parse_u64(&row.initial_size_lots, "initialSizeLots")?;
-        let Some(id) = self.match_placing(row.side, price, initial, self.message_slot) else {
+        let remaining = parse_u64(&row.size_remaining_lots, "sizeRemainingLots")?;
+        let Some(id) = self.match_placing(row.side, price, initial, remaining, self.message_slot)
+        else {
             return Ok(None);
         };
+        // A newly visible GTC remainder may have taken liquidity at
+        // multiple prices during a stream gap. No trade history accompanies
+        // a snapshot, so the limit is not proof of the execution price.
+        let order = &self.orders[&id];
+        if gap && order.kind == PacketKind::Limit && remaining < order.unfilled() {
+            return Err(format!(
+                "ambiguous Phoenix partial limit fill after a stream gap for {id}"
+            ));
+        }
         self.rest(&id, seq, now, events);
         Ok(Some(id))
     }
@@ -445,6 +460,7 @@ impl Tracker {
         row: &OrderRow,
         now: Timestamp,
         makers: &mut MakerRows,
+        gap: bool,
         events: &mut Vec<VenueEvent>,
     ) -> Result<(), String> {
         let seq = parse_u64(&row.order_sequence_number, "orderSequenceNumber")?;
@@ -452,7 +468,7 @@ impl Tracker {
             return Ok(());
         }
         let remaining = parse_u64(&row.size_remaining_lots, "sizeRemainingLots")?;
-        let Some(id) = self.row_order(row, seq, now, events)? else {
+        let Some(id) = self.row_order(row, seq, now, gap, events)? else {
             return Err(format!(
                 "an order this session did not place rests on Phoenix {}: {:?} {} lots at {} \
                  ticks (sequence {seq})",
@@ -460,15 +476,18 @@ impl Tracker {
             ));
         };
         let order = &self.orders[&id];
-        if remaining > order.size_lots {
+        if remaining > order.ledger.quantity {
             return Err(format!(
                 "Phoenix order {id} rests {remaining} lots, more than its {}",
-                order.size_lots
+                order.ledger.quantity
             ));
         }
-        let done = order.size_lots - remaining;
-        if done > order.filled_lots {
-            let lots = done - order.filled_lots;
+        if !makers.rows.is_empty() {
+            makers.reported.insert(seq);
+        }
+        let done = order.ledger.quantity - remaining;
+        if done > order.ledger.fills.executed() {
+            let lots = done - order.ledger.fills.executed();
             self.fill_from_makers(&id, lots, format!("{seq}:{done}"), makers, now, events)?;
         }
         Ok(())
@@ -487,7 +506,7 @@ impl Tracker {
         events: &mut Vec<VenueEvent>,
     ) -> Result<(), String> {
         let order = &self.orders[id];
-        let (side, ticks) = (order.side, order.price_ticks);
+        let (side, ticks) = (order.ledger.side, order.price_ticks);
         let price = self.rules.price(ticks);
         let mut covered = 0;
         for fill in makers.draw(side, ticks, lots, price) {
@@ -513,46 +532,41 @@ impl Tracker {
         Ok(())
     }
 
-    /// The oldest order being placed that `side`, `price`, and `initial`
-    /// describe, one whose transaction landed by `slot` first. A limit
-    /// order that took liquidity rests less than it asked for, so an exact
-    /// size is preferred but a smaller row also matches.
+    /// A taker fill identifies its transaction even before status polling
+    /// confirms it. Match the remainder before considering an equally sized
+    /// fresh order. A later landing cannot own this row.
     fn match_placing(
         &self,
         side: WireSide,
         price: u64,
         initial: u64,
+        remaining: u64,
         slot: u64,
     ) -> Option<InternalOrderId> {
         let side = side_of(side);
-        let candidates = || {
-            self.orders.iter().filter(move |(_, order)| {
+        self.orders
+            .iter()
+            .filter(|(_, order)| {
                 order.state == State::Placing
                     && order.placed_by.is_some()
                     && order.kind != PacketKind::ImmediateOrCancel
-                    && order.side == side
+                    && order.ledger.side == side
                     && order.price_ticks == price
+                    && order.unfilled() >= remaining
+                    && (order.ledger.quantity == initial
+                        || (order.kind == PacketKind::Limit && order.unfilled() >= initial))
+                    && !self.landed_after(order.placed_by.as_deref(), slot)
             })
-        };
-        let oldest = |exact: bool| {
-            candidates()
-                .filter(|(_, order)| {
-                    if exact {
-                        order.size_lots == initial
-                    } else {
-                        order.size_lots > initial
-                    }
-                })
-                .min_by_key(|(_, order)| {
-                    let signature = order.placed_by.as_deref();
-                    (
-                        !self.landed_by(signature, slot),
-                        self.tx_position(signature),
-                    )
-                })
-                .map(|(id, _)| id.clone())
-        };
-        oldest(true).or_else(|| oldest(false))
+            .min_by_key(|(_, order)| {
+                let signature = order.placed_by.as_deref();
+                (
+                    order.unfilled() != initial && order.ledger.quantity != initial,
+                    order.ledger.fills.executed() == 0,
+                    !self.landed_by(signature, slot),
+                    self.tx_position(signature),
+                )
+            })
+            .map(|(id, _)| id.clone())
     }
 
     fn accept(
@@ -565,19 +579,20 @@ impl Tracker {
         let Some(order) = self.orders.get_mut(id) else {
             return;
         };
-        if order.accepted {
+        if order.ledger.venue().is_some() {
             return;
         }
-        order.accepted = true;
-        let venue_order_id = match seq {
+        let venue_order_id: monte_core::VenueOrderId = match seq {
             Some(seq) => format!("{}:{seq}", order.price_ticks),
             None => order.placed_by.clone().unwrap_or_default(),
-        };
+        }
+        .into();
+        order.ledger.state = crate::recovery::OrderState::Accepted(venue_order_id.clone());
         events.push(
             OrderEvent::Accepted {
                 timestamp: now,
                 internal_order_id: id.clone(),
-                venue_order_id: venue_order_id.into(),
+                venue_order_id,
                 transaction_hash: order.placed_by.clone(),
             }
             .into(),
@@ -618,16 +633,14 @@ impl Tracker {
         }
         self.accept(id, None, now, events);
         let order = self.orders.get_mut(id).expect("checked above");
-        if order.filled_lots + fill.lots > order.size_lots {
-            return Err(format!(
-                "Phoenix fills of order {id} add up to more than its {} lots",
-                order.size_lots
-            ));
-        }
-        order.filled_lots += fill.lots;
-        let left_book = order.filled_lots == order.size_lots;
+        order
+            .ledger
+            .fills
+            .execute(order.ledger.quantity, fill.lots)
+            .map_err(|why| format!("Phoenix fill of order {id}: {why}"))?;
+        let left_book = order.ledger.fills.executed() == order.ledger.quantity;
         let signed = order.sign() * fill.lots as i64;
-        let side = order.side;
+        let side = order.ledger.side;
         let hash = order.placed_by.clone();
         let quantity = self.rules.quantity(fill.lots as i64);
         let event = OrderEvent::Filled {
@@ -681,19 +694,20 @@ impl Tracker {
         now: Timestamp,
         events: &mut Vec<VenueEvent>,
     ) -> Result<(), String> {
-        let Some(id) = self.row_order(row, seq, now, events)? else {
+        let Some(id) = self.row_order(row, seq, now, false, events)? else {
             return Ok(());
         };
         let order = &self.orders[&id];
-        let (side, ticks) = (order.side, order.price_ticks);
+        let (side, ticks) = (order.ledger.side, order.price_ticks);
         let unfilled = order.unfilled();
         // A closed row repeats the size that rested before it left, so what
         // it shows filled is only a lower bound.
         let remaining = parse_u64(&row.size_remaining_lots, "sizeRemainingLots")?;
         let shown = order
-            .size_lots
+            .ledger
+            .quantity
             .saturating_sub(remaining)
-            .saturating_sub(order.filled_lots);
+            .saturating_sub(order.ledger.fills.executed());
         let available = makers.available(side, ticks);
         // A close does not prove the order took any of the extra lots.
         // Another order at this price may have filled without a row.
@@ -710,7 +724,7 @@ impl Tracker {
         }
         let lots = shown.max(available).min(unfilled);
         if lots > 0 {
-            let fallback = format!("{seq}:{}", order.filled_lots + lots);
+            let fallback = format!("{seq}:{}", order.ledger.fills.executed() + lots);
             self.fill_from_makers(&id, lots, fallback, makers, now, events)?;
         }
         if self
@@ -748,7 +762,7 @@ impl Tracker {
             let fill = Fill {
                 lots,
                 price: self.rules.price(order.price_ticks),
-                id: format!("{seq}:{}", order.filled_lots + lots),
+                id: format!("{seq}:{}", order.ledger.fills.executed() + lots),
                 fee: None,
                 venue_ns: None,
             };
@@ -763,7 +777,7 @@ impl Tracker {
     /// Maker rows no order row showed: fills of orders whose rows the
     /// delta left out, such as one placed and filled within it. Resting
     /// orders take them first, by sequence, then orders being placed, by
-    /// when they were sent.
+    /// unique attribution only. Send order does not imply landing order.
     fn apply_unrowed(
         &mut self,
         makers: &mut MakerRows,
@@ -772,7 +786,7 @@ impl Tracker {
     ) -> Result<(), String> {
         while let Some(row) = makers.first_left() {
             let (side, ticks) = (row.side, row.ticks);
-            let Some(id) = self.unrowed_match(side, ticks) else {
+            let Some(id) = self.unrowed_match(side, ticks, &makers.reported)? else {
                 return Err(format!(
                     "a Phoenix maker fill ({:?} {} lots at {ticks} ticks, fill {}) matches no \
                      order this session placed",
@@ -796,7 +810,12 @@ impl Tracker {
         Ok(())
     }
 
-    fn unrowed_match(&self, side: Side, ticks: u64) -> Option<InternalOrderId> {
+    fn unrowed_match(
+        &self,
+        side: Side,
+        ticks: u64,
+        reported: &HashSet<u64>,
+    ) -> Result<Option<InternalOrderId>, String> {
         let candidates = self
             .orders
             .iter()
@@ -804,19 +823,28 @@ impl Tracker {
         let resting = candidates
             .clone()
             .filter_map(|(id, order)| match order.state {
-                State::Resting(seq) => Some((seq, id)),
+                State::Resting(seq) if !reported.contains(&seq) => Some((seq, id)),
                 _ => None,
             })
             // Phoenix numbers bids with inverted sequence numbers, so the
             // oldest bid has the highest.
             .min_by_key(|(seq, _)| if side == Side::Buy { !*seq } else { *seq })
             .map(|(_, id)| id.clone());
-        resting.or_else(|| {
-            candidates
-                .filter(|(_, order)| order.state == State::Placing && order.placed_by.is_some())
-                .min_by_key(|(_, order)| self.tx_position(order.placed_by.as_deref()))
-                .map(|(id, _)| id.clone())
-        })
+        if resting.is_some() {
+            return Ok(resting);
+        }
+        let mut placing = candidates.filter(|(_, order)| {
+            order.state == State::Placing
+                && order.placed_by.is_some()
+                && !self.landed_after(order.placed_by.as_deref(), self.message_slot)
+        });
+        let first = placing.next();
+        if placing.next().is_some() {
+            return Err(format!(
+                "ambiguous Phoenix maker fill at {ticks} ticks across placements"
+            ));
+        }
+        Ok(first.map(|(id, _)| id.clone()))
     }
 
     /// The order left the book with lots unfilled.
@@ -974,8 +1002,13 @@ impl Tracker {
         if order.state != State::Placing {
             return;
         }
-        if coalesced && order.kind == PacketKind::PostOnly && !order.accepted && order.filled_lots == 0 {
+        if coalesced
+            && order.kind == PacketKind::PostOnly
+            && order.ledger.venue().is_none()
+            && order.ledger.fills.executed() == 0
+        {
             order.state = State::Done;
+            order.ledger.state = crate::recovery::OrderState::Rejected;
             let hash = order.placed_by.clone();
             let pending_cancel = !matches!(
                 std::mem::replace(&mut order.cancel, Cancel::None),

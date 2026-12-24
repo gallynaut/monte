@@ -109,11 +109,14 @@ struct Exchange {
     position: i64,
     /// An older position the REST replica still serves.
     rest_position: Option<i64>,
+    account_reads: usize,
     /// The REST snapshot's sequence; the stream numbers its own.
     sequence: u64,
     slot: u64,
     block_height: u64,
     blockhashes_served: u8,
+    /// Hold one RPC response while the test queues work and closes the sender.
+    pause_rpc: Option<(&'static str, tokio::sync::oneshot::Receiver<()>)>,
     next_seq: u64,
     /// Signatures with a status: their slot, error, and commitment.
     statuses: HashMap<String, (u64, Option<Value>, &'static str)>,
@@ -126,6 +129,9 @@ struct Exchange {
     /// Apply the dropped placement immediately after the first sweep.
     land_after_sweep: bool,
     status_polls: Vec<u64>,
+    history_lag: u64,
+    history_reads: usize,
+    fail_status_until_second_sweep: bool,
     /// Take the next transaction, report it `processed` with this error,
     /// and never confirm it: a minority fork's.
     processed_error_next: Option<Value>,
@@ -414,9 +420,20 @@ impl Exchange {
                 }))
             }
             "getBlockHeight" => ok(json!(self.block_height)),
+            "getEpochInfo" => {
+                ok(json!({"blockHeight": self.block_height, "absoluteSlot": self.slot}))
+            }
             "getBalance" => ok(json!({"context": {"slot": self.slot}, "value": 2_000_000_000u64})),
             "getSignatureStatuses" => {
                 self.status_polls.push(crate::worker::now_timestamp_ns());
+                if self.fail_status_until_second_sweep && self.received.len() < 3 {
+                    return json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32005,"message":"unavailable"}});
+                }
+                let mut slot = self.slot;
+                if request["params"][1]["searchTransactionHistory"] == true {
+                    self.history_reads += 1;
+                    slot -= self.history_lag;
+                }
                 let statuses: Vec<Value> = request["params"][0]
                     .as_array()
                     .unwrap()
@@ -433,7 +450,7 @@ impl Exchange {
                         },
                     )
                     .collect();
-                ok(json!({"context": {"slot": self.slot}, "value": statuses}))
+                ok(json!({"context": {"slot": slot}, "value": statuses}))
             }
             "getRecentPrioritizationFees" => {
                 let entries: Vec<Value> = self
@@ -559,7 +576,7 @@ fn decode(base64_tx: &str) -> DecodedTx {
 
 fn exchange_view(isolated_only: bool) -> Value {
     let program = ProgramAccounts::derive(program_id()).unwrap();
-    json!({
+    let mut view = json!({
         "keys": {
             "programId": PROD_PROGRAM_ID,
             "globalConfig": program.global_config.to_string(),
@@ -579,7 +596,12 @@ fn exchange_view(isolated_only: bool) -> Value {
             "tickSize": TICK_SIZE,
             "baseLotsDecimals": BASE_LOTS_DECIMALS,
         }],
-    })
+    });
+    let mut eth = view["markets"][0].clone();
+    eth["symbol"] = json!("ETH");
+    eth["assetId"] = json!(2);
+    view["markets"].as_array_mut().unwrap().push(eth);
+    view
 }
 
 struct FakePhoenix {
@@ -655,10 +677,14 @@ impl FakePhoenix {
                             let Some((method, path, body)) = read_request(&mut stream).await else {
                                 return;
                             };
+                            let mut pause = None;
                             let reply = {
                                 let mut state = state.lock().unwrap();
                                 if method == "POST" {
                                     let request: Value = serde_json::from_slice(&body).unwrap();
+                                    if state.pause_rpc.as_ref().is_some_and(|(name, _)| request["method"] == *name) {
+                                        pause = state.pause_rpc.take();
+                                    }
                                     state.rpc(&request)
                                 } else if path == "/v1/view/exchange" {
                                     exchange_view(state.isolated_only)
@@ -666,6 +692,7 @@ impl FakePhoenix {
                                     "/v1/trader/state/{}?traderPdaIndex=0",
                                     authority()
                                 )) {
+                                    state.account_reads += 1;
                                     let mut snapshot = state.snapshot_body();
                                     if let Some(lots) = state.rest_position {
                                         snapshot["subaccounts"][0]["positions"][0]["basePositionLots"] = json!(lots.to_string());
@@ -676,6 +703,9 @@ impl FakePhoenix {
                                 }
                             }
                             .to_string();
+                            if let Some((_, release)) = pause {
+                                let _ = release.await;
+                            }
                             let response = format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
                                  Content-Length: {}\r\nConnection: close\r\n\r\n{reply}",
@@ -706,6 +736,7 @@ impl FakePhoenix {
 
     fn config(&self) -> PhoenixLiveConfig {
         PhoenixLiveConfig {
+            pending_markets: vec![],
             rpc_url: format!("{}/rpc", self.http_url),
             send_urls: Vec::new(),
             rest_url: self.http_url.clone(),
@@ -931,6 +962,13 @@ fn startup_refuses_an_account_resting_orders_in_another_market() {
         .err()
         .expect("startup refuses");
     assert!(error.to_string().contains("ETH"), "{error}");
+    let mut config = server.config();
+    config
+        .pending_markets
+        .push((InstrumentId::from("PHOENIX.ETHUSDCP"), Some(2)));
+    let (venue, _) = connect_with_limits(config, RecoveryLimits::default()).unwrap();
+    drop(venue);
+    assert!(server.lock().received.is_empty());
 }
 
 /// Order entry trades the cross-margin subaccount, which an isolated-only
@@ -1221,7 +1259,11 @@ fn a_send_that_never_lands_is_refused_once_its_blockhash_expires() {
         venue.poll().is_empty(),
         "nothing is decided before the blockhash expires"
     );
+    server.lock().history_lag = 1;
     server.lock().block_height += BLOCKHASH_LIFETIME + 1;
+    wait_for(&server, "stale history", |s| s.history_reads >= 2);
+    assert!(venue.poll().is_empty());
+    server.lock().history_lag = 0;
     let events = wait_until(&mut venue, "the expiry", |e| {
         e.iter().any(|e| matches!(e, OrderEvent::Rejected { .. }))
     });
@@ -1491,6 +1533,9 @@ fn a_processed_error_does_not_fail_the_order() {
     std::thread::sleep(Duration::from_millis(900));
     assert!(venue.poll().is_empty(), "a processed error decides nothing");
     server.lock().block_height += BLOCKHASH_LIFETIME + 1;
+    wait_for(&server, "processed history", |s| s.history_reads >= 2);
+    assert!(venue.poll().is_empty());
+    server.lock().statuses.clear();
     let events = wait_until(&mut venue, "the expiry", |e| {
         e.iter().any(|e| matches!(e, OrderEvent::Rejected { .. }))
     });
@@ -1785,13 +1830,23 @@ fn skipped_multi_limit_post_only_order_settles_as_rejected() {
     // $150.00 -> 15_000 ticks; fake skips it inside PlaceMultiLimitOrder.
     exchange.skip_multi_limit_price = Some(15_000);
     let server = FakePhoenix::start(exchange);
-    let (mut venue, _) = server.connect();
-    venue
-        .submit(submit("good-bid", Side::Buy, 149.0, 0.1, true))
+    // Queue both commands before starting the worker. Two separate
+    // submit calls on a running worker can become single-order packets,
+    // which do not exercise the multi-limit skip path.
+    let config = server.config();
+    let (tx, commands) = tokio::sync::mpsc::channel(super::COMMAND_CAPACITY);
+    for (id, price) in [("good-bid", 149.0), ("cross-bid", 150.0)] {
+        tx.try_send(crate::worker::WorkerCommand::Submit(submit(
+            id,
+            Side::Buy,
+            price,
+            0.1,
+            true,
+        )))
         .unwrap();
-    venue
-        .submit(submit("cross-bid", Side::Buy, 150.0, 0.1, true))
-        .unwrap();
+    }
+    let (mut venue, _) =
+        super::connect_with_queue(config, RecoveryLimits::default(), (tx, commands)).unwrap();
     let events = wait_until(&mut venue, "ack + post-only reject", |e| {
         accepted(e, "good-bid")
             && e.iter().any(|ev| {
@@ -1936,7 +1991,13 @@ fn a_close_cannot_take_an_unrowed_orders_maker_fill() {
             tracker.on_message(&frame, 1, at),
             Err(super::adapter::Fault::Fatal(error)) if error.contains("ambiguous")
         ));
-        assert_eq!(tracker.orders[&InternalOrderId::from("a")].filled_lots, 0);
+        assert_eq!(
+            tracker.orders[&InternalOrderId::from("a")]
+                .ledger
+                .fills
+                .executed(),
+            0
+        );
     }
 }
 
@@ -2175,4 +2236,339 @@ fn explicit_status_precedes_legacy_rooted_confirmations() {
     assert!(confirmed(
         json!({"slot": 4, "err": null, "confirmationStatus": "confirmed"})
     ));
+}
+
+#[test]
+fn reversed_placements_cannot_assign_a_maker_fill_by_send_order() {
+    let mut tracker = started_tracker();
+    let at = Instant::now();
+    sent_order(&mut tracker, submit("a", Side::Buy, 150., 0.1, true));
+    sent_order(&mut tracker, submit("b", Side::Buy, 150., 0.05, true));
+    tracker.landed("tx-b", 6, at);
+    let maker = Exchange::default().trade("maker", 0, true, 15000, 50, "maker");
+    assert!(
+        matches!(tracker.on_message(&delta(6, 1, vec![], vec![maker]), 1, at),
+        Err(super::adapter::Fault::Fatal(error)) if error.contains("ambiguous"))
+    );
+    assert_eq!(
+        tracker.orders[&InternalOrderId::from("a")]
+            .ledger
+            .fills
+            .executed(),
+        0
+    );
+}
+
+#[test]
+fn reconnect_cannot_price_an_aggressive_fill_from_the_resting_limit() {
+    let mut tracker = started_tracker();
+    sent_order(&mut tracker, submit("a", Side::Buy, 150., 0.1, false));
+    tracker.sequence = None;
+    let msg = message(json!({
+        "channel":"traderState", "authority":"A", "traderPdaIndex":0, "slot":7,
+        "messageType":"snapshot", "subaccounts":[{"subaccountIndex":0,
+            "sequence":0, "collateral":"0", "positions":[{"symbol":SYMBOL,"basePositionLots":"40"}],
+            "orders":[{"symbol":SYMBOL,"orders":[order_row(9,60,60)]}]}]
+    }));
+    assert!(matches!(tracker.on_message(&msg,1,Instant::now()),
+        Err(super::adapter::Fault::Fatal(error)) if error.contains("partial limit")));
+    assert_eq!(tracker.expected_position, 0);
+}
+
+#[test]
+fn shutdown_sweeps_while_the_status_endpoint_is_unavailable() {
+    let server = FakePhoenix::start(Exchange {
+        drop_next: true,
+        land_after_sweep: true,
+        fail_status_until_second_sweep: true,
+        ..Exchange::default()
+    });
+    let mut config = server.config();
+    config.shutdown_grace = Duration::from_millis(50);
+    let (mut venue, _) = connect_with_limits(config, RecoveryLimits::default()).unwrap();
+    venue
+        .submit(submit("late", Side::Buy, 150., 0.1, true))
+        .unwrap();
+    wait_for(&server, "placement", |s| !s.received.is_empty());
+    venue.verify_shutdown().unwrap();
+    let state = server.lock();
+    assert!(state.orders.is_empty());
+    assert!(state.received.len() >= 3);
+}
+
+#[test]
+fn recovery_refuses_new_orders_until_the_rest_position_matches() {
+    let server = FakePhoenix::start(Exchange::default());
+    let (mut venue, _) = server.connect();
+    venue
+        .submit(submit("resting", Side::Buy, 150., 0.1, true))
+        .unwrap();
+    wait_until(&mut venue, "ack", |events| accepted(events, "resting"));
+    let before = {
+        let mut state = server.lock();
+        state.rest_position = Some(99);
+        state.disconnect();
+        state.account_reads
+    };
+    wait_for(&server, "recovery account check", |state| {
+        state.account_reads > before
+    });
+    venue
+        .submit(submit("during", Side::Buy, 149., 0.1, true))
+        .unwrap();
+    wait_until(&mut venue, "recovery refusal", |events| {
+        events.iter().any(|e| {
+            matches!(
+                e,
+                OrderEvent::Rejected {
+                    reason: RejectReason::Reconnecting(_),
+                    ..
+                }
+            ) && is_for(e, "during")
+        })
+    });
+    assert_eq!(server.lock().received.len(), 1);
+    server.lock().rest_position = None;
+    wait_for(&server, "fresh position", |state| {
+        state.account_reads > before + 1
+    });
+    // Seeing the HTTP request does not imply its response has reached
+    // the worker. Retry only a command explicitly refused as reconnecting.
+    for attempt in 0..20 {
+        let id = format!("after-{attempt}");
+        venue
+            .submit(submit(&id, Side::Buy, 148., 0.1, true))
+            .unwrap();
+        let events = wait_until(&mut venue, "post-recovery response", |events| {
+            events.iter().any(|event| is_for(event, &id))
+        });
+        if accepted(&events, &id) {
+            return;
+        }
+        assert!(events.iter().any(|event| matches!(
+            event,
+            OrderEvent::Rejected {
+                reason: RejectReason::Reconnecting(_),
+                ..
+            }
+        )));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("Phoenix did not resume after the REST account caught up");
+}
+
+#[test]
+fn a_resting_row_cannot_take_another_placements_fill_in_the_same_delta() {
+    let mut tracker = started_tracker();
+    let at = Instant::now();
+    sent_order(&mut tracker, submit("a", Side::Buy, 150.0, 0.1, true));
+    sent_order(&mut tracker, submit("b", Side::Buy, 150.0, 0.05, true));
+    tracker.landed("tx-b", 6, at);
+    tracker.landed("tx-a", 7, at);
+    // B filled completely before A rested. Only A has a row in this delta.
+    let maker = Exchange::default().trade("maker", 0, true, 15000, 50, "maker");
+    let frame = delta(7, 1, vec![order_row(9, 100, 100)], vec![maker]);
+    let events: Vec<_> = tracker
+        .on_message(&frame, 1, at)
+        .unwrap()
+        .into_iter()
+        .map(|event| event.event)
+        .collect();
+    assert_eq!(fills(&events, "b"), vec![(0.05, true)]);
+    assert!(fills(&events, "a").is_empty());
+    assert_eq!(tracker.by_seq[&9], InternalOrderId::from("a"));
+    assert_eq!(tracker.orders[&tracker.by_seq[&9]].unfilled(), 100);
+    assert_eq!(tracker.expected_position, 50);
+}
+
+#[test]
+fn shutdown_refuses_buffered_and_admitted_placements_before_broadcast() {
+    use crate::worker::WorkerCommand;
+    for method in ["getLatestBlockhash", "sendTransaction"] {
+        let (release, pause) = tokio::sync::oneshot::channel();
+        let server = FakePhoenix::start(Exchange {
+            pause_rpc: Some((method, pause)),
+            ..Exchange::default()
+        });
+        let (tx, commands) = tokio::sync::mpsc::channel(super::COMMAND_CAPACITY);
+        let weak = tx.downgrade();
+        // The worker admits both before starting the first transaction.
+        tx.try_send(WorkerCommand::Submit(submit(
+            "bid",
+            Side::Buy,
+            149.0,
+            0.1,
+            true,
+        )))
+        .unwrap();
+        tx.try_send(WorkerCommand::Submit(ioc(
+            "admitted",
+            Side::Sell,
+            149.0,
+            0.1,
+        )))
+        .unwrap();
+        let (mut venue, _) =
+            super::connect_with_queue(server.config(), RecoveryLimits::default(), (tx, commands))
+                .unwrap();
+        wait_for(&server, "paused RPC", |state| state.pause_rpc.is_none());
+        venue.submit(ioc("queued", Side::Sell, 149.0, 0.1)).unwrap();
+        // Only let the worker continue once verify_shutdown has closed the queue.
+        let unblock = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while weak.strong_count() > 0 {
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            release.send(()).unwrap();
+        });
+        venue.verify_shutdown().unwrap();
+        unblock.join().unwrap();
+        let state = server.lock();
+        assert_eq!(state.position, 0, "{method}");
+        assert!(state.orders.is_empty());
+        let events = venue.poll();
+        let timings = venue.poll_action_lifecycle_timestamps();
+        let mut refused = vec!["admitted", "queued"];
+        if method == "getLatestBlockhash" {
+            assert!(state.received.is_empty());
+            refused.push("bid");
+        } else {
+            assert_eq!(state.received[0].phoenix_ops(), vec![PLACE_LIMIT_ORDER]);
+            assert_eq!(
+                state.received.last().unwrap().phoenix_ops(),
+                vec![CANCEL_ALL]
+            );
+        }
+        for id in refused {
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| is_for(e, id)
+                        && matches!(
+                            e,
+                            OrderEvent::Rejected {
+                                reason: RejectReason::NotSent(_),
+                                ..
+                            }
+                        ))
+                    .count(),
+                1,
+                "{id}: {events:?}"
+            );
+            let times: Vec<_> = timings
+                .iter()
+                .filter(|t| t.internal_order_id.as_str() == id)
+                .collect();
+            assert_eq!(times.len(), 1);
+            assert!(times[0].timing.send_start_ts.is_none());
+        }
+    }
+}
+
+#[test]
+fn partial_taker_remainder_belongs_to_the_signature_that_filled() {
+    for other_slot in [None, Some(7)] {
+        let mut tracker = started_tracker();
+        let at = Instant::now();
+        sent_order(&mut tracker, submit("b", Side::Buy, 150., 0.06, true));
+        sent_order(&mut tracker, submit("a", Side::Buy, 150., 0.1, false));
+        if let Some(slot) = other_slot {
+            tracker.landed("tx-b", slot, at);
+        }
+        let trade = Exchange::default().trade("tx-a", 0, true, 14900, 40, "taker");
+        tracker
+            .on_message(&delta(6, 1, vec![order_row(9, 60, 60)], vec![trade]), 1, at)
+            .unwrap();
+        assert_eq!(tracker.by_seq[&9], InternalOrderId::from("a"));
+        assert_eq!(tracker.orders[&tracker.by_seq[&9]].unfilled(), 60);
+        assert_eq!(tracker.expected_position, 40);
+        tracker
+            .on_message(&delta(7, 2, vec![order_row(10, 60, 60)], vec![]), 1, at)
+            .unwrap();
+        assert_eq!(tracker.by_seq[&10], InternalOrderId::from("b"));
+    }
+}
+
+#[test]
+fn snapshot_sequence_gap_cannot_price_a_new_limit_remainder() {
+    let mut tracker = started_tracker();
+    let at = Instant::now();
+    tracker
+        .on_message(&delta(6, 1, vec![], vec![]), 1, at)
+        .unwrap();
+    sent_order(&mut tracker, submit("a", Side::Buy, 150., 0.1, false));
+    let msg = message(json!({
+        "channel":"traderState", "authority":"A", "traderPdaIndex":0, "slot":7,
+        "messageType":"snapshot", "subaccounts":[{"subaccountIndex":0,
+            "sequence":3, "collateral":"0", "positions":[{"symbol":SYMBOL,"basePositionLots":"40"}],
+            "orders":[{"symbol":SYMBOL,"orders":[order_row(9,60,60)]}]}]
+    }));
+    assert!(matches!(tracker.on_message(&msg,1,at),
+        Err(super::adapter::Fault::Fatal(error)) if error.contains("partial limit")));
+    assert_eq!(tracker.expected_position, 0);
+    assert!(tracker.by_seq.is_empty());
+}
+
+#[test]
+fn a_future_landing_cannot_own_an_earlier_row() {
+    let mut tracker = started_tracker();
+    let at = Instant::now();
+    sent_order(&mut tracker, submit("future", Side::Buy, 150., 0.1, true));
+    tracker.landed("tx-future", 7, at);
+    let earlier = delta(6, 1, vec![order_row(9, 100, 100)], vec![]);
+    assert!(matches!(
+        tracker.on_message(&earlier, 1, at),
+        Err(super::adapter::Fault::Fatal(_))
+    ));
+    assert!(tracker.by_seq.is_empty());
+}
+
+#[test]
+fn shutdown_deadline_includes_a_stalled_sweep_broadcast() {
+    let server = FakePhoenix::start(Exchange::default());
+    let mut config = server.config();
+    config.shutdown_grace = Duration::from_millis(150);
+    let (mut venue, _) = connect_with_limits(config, RecoveryLimits::default()).unwrap();
+    venue
+        .submit(submit("a", Side::Buy, 150., 0.1, true))
+        .unwrap();
+    wait_until(&mut venue, "ack", |events| accepted(events, "a"));
+    let (_release, pause) = tokio::sync::oneshot::channel();
+    server.lock().pause_rpc = Some(("sendTransaction", pause));
+    let start = Instant::now();
+    let error = venue.verify_shutdown().unwrap_err();
+    assert!(error.message().contains("timed out"), "{error}");
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert!(server.lock().pause_rpc.is_none());
+}
+
+#[test]
+fn shutdown_waits_for_an_interim_sweep_even_after_final_confirmation() {
+    let server = FakePhoenix::start(Exchange {
+        drop_next: true,
+        ..Exchange::default()
+    });
+    let (mut venue, _) = server.connect();
+    venue
+        .submit(submit("late", Side::Buy, 150., 0.1, true))
+        .unwrap();
+    wait_for(&server, "placement", |s| !s.received.is_empty());
+    server.lock().drop_next = true;
+    let shutdown = std::thread::spawn(move || venue.verify_shutdown());
+    wait_for(&server, "interim sweep", |s| s.received.len() >= 2);
+    {
+        let mut state = server.lock();
+        let late = state.received[0].clone();
+        state.apply(&late);
+    }
+    wait_for(&server, "final sweep", |s| s.received.len() >= 3);
+    let polls = server.lock().status_polls.len();
+    wait_for(&server, "outstanding sweep checks", |s| {
+        s.status_polls.len() >= polls + 2
+    });
+    assert!(!shutdown.is_finished());
+    server.lock().block_height += BLOCKHASH_LIFETIME + 1;
+    shutdown.join().unwrap().unwrap();
+    assert!(server.lock().history_reads > 0);
 }

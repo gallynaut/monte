@@ -125,6 +125,7 @@ pub(crate) struct StartupOrders<'a> {
     pub trader_pda_index: u8,
     pub subaccount: u8,
     pub symbol: &'a str,
+    pub pending_symbols: Vec<&'a str>,
     pub sender: &'a TxSender,
     /// The slot the last cancel-all landed in.
     pub cancelled_at: Option<u64>,
@@ -154,7 +155,13 @@ impl RestingAtStartup for StartupOrders<'_> {
             self.swept.insert(seq);
             own.push(format!("{}:{seq}", row.price_ticks));
         }
-        let others = sub.other_markets_with_orders(self.symbol);
+        let mut others = sub.other_markets_with_orders(self.symbol);
+        others.retain(|symbol| {
+            !self
+                .pending_symbols
+                .iter()
+                .any(|pending| symbol.eq_ignore_ascii_case(pending))
+        });
         let other_market = (!others.is_empty()).then(|| {
             ExecutionError::new(format!(
                 "the Phoenix trader rests orders in other markets ({}); one wallet trades one \

@@ -46,6 +46,7 @@ pub(crate) struct BackfillConfig {
     pub segment_duration: Duration,
     pub codec: Codec,
     pub require_verified_book: bool,
+    pub staging: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -586,6 +587,40 @@ async fn closing_books(
     Ok(closing)
 }
 
+/// The Python publisher promotes every segment under a staging root. Bind
+/// that tree to its resolved listings and policy under the writer lock,
+/// before a completed segment can bypass manifest verification.
+fn check_staging(config: &BackfillConfig, markets: &[HistoryMarket]) -> Result<()> {
+    let root = config.market_data_root.join("phoenix");
+    let path = root.join(".backfill.json");
+    let mut listings: Vec<_> = markets
+        .iter()
+        .map(|m| (&m.definition, m.active_start_s, m.active_end_s))
+        .collect();
+    listings.sort_by_key(|(definition, _, _)| definition.asset_id);
+    let scope = serde_json::json!({
+        "listings": listings,
+        "start": config.write_start_ns,
+        "end": config.write_end_ns,
+        "require_verified_book": config.require_verified_book,
+    });
+    if path.try_exists()? {
+        let previous: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        ensure!(
+            previous == scope,
+            "Phoenix staging markets or verification policy changed. Use a fresh --staging-root"
+        );
+    } else {
+        ensure!(
+            !root.join("events").try_exists()?,
+            "Phoenix staging has no provenance. Use a fresh --staging-root"
+        );
+        std::fs::create_dir_all(&root)?;
+        std::fs::write(path, serde_json::to_vec(&scope)?)?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn run_backfill(config: &BackfillConfig) -> Result<BackfillSummary> {
     ensure!(
         config.write_start_ns >= 0 && config.write_start_ns < config.write_end_ns,
@@ -614,6 +649,9 @@ pub(crate) async fn run_backfill(config: &BackfillConfig) -> Result<BackfillSumm
     )
     .map_err(|e| anyhow!(e))?;
 
+    if config.staging {
+        check_staging(config, &markets)?;
+    }
     let mut states: Vec<AssetStreamState> = Vec::new();
     for market in &markets {
         let active_start_ns = market.active_start_s.saturating_mul(NS_PER_SECOND);
@@ -711,24 +749,44 @@ pub(crate) async fn run_backfill(config: &BackfillConfig) -> Result<BackfillSumm
             .zip(midnight_ns(next_day))
             .ok_or_else(|| anyhow!("date overflow at {day}"))?;
 
-        // A market with no image yet today opens on the book it closed
-        // yesterday with, as it would had the run started then.
-        if day == from_date {
-            let unopened: HashSet<u32> = states
-                .iter()
-                .filter(|state| state.active_start_ns < day_start_ns)
-                .filter(|state| {
-                    let hours = l2_by_asset.get(&state.asset_id);
-                    !hours.into_iter().flatten().any(|entry| {
-                        let hour_end_ns = day_start_ns + (i64::from(entry.hour) + 1) * NS_PER_HOUR;
-                        entry.rows > 0 && hour_end_ns <= state.writer.start_ns()
-                    })
-                })
-                .map(|state| state.asset_id)
-                .collect();
-            if !unopened.is_empty()
-                && let Some(previous_day) = day.pred_opt()
-            {
+        // Read a partial opening hour once before deciding whether we
+        // need yesterday. A bad prior manifest must not block a window
+        // whose opening image is already available today.
+        let mut opening_hours = HashMap::new();
+        if day == from_date
+            && let Some(previous_day) = day.pred_opt()
+        {
+            let mut unopened = HashSet::new();
+            for state in &states {
+                if state.active_start_ns >= day_start_ns {
+                    continue;
+                }
+                let start = state.writer.start_ns();
+                let id = state.asset_id;
+                if let Some(entry) = l2_by_asset
+                    .get(&id)
+                    .and_then(|hours| hours.iter().find(|e| e.rows > 0))
+                {
+                    let hour_start = day_start_ns + i64::from(entry.hour) * NS_PER_HOUR;
+                    if hour_start + NS_PER_HOUR <= start {
+                        continue;
+                    }
+                    if hour_start < start {
+                        let bytes = client
+                            .fetch_verified_object(&entry.path, &entry.sha256, entry.bytes)
+                            .await?;
+                        let books = decode_book_hour(entry, bytes, id)?;
+                        let first = books.first().context("empty Phoenix opening hour")?;
+                        let ready = timeline.received_ns(first.slot, first.timestamp_s)? < start;
+                        opening_hours.insert(id, (entry.hour, books));
+                        if ready {
+                            continue;
+                        }
+                    }
+                }
+                unopened.insert(id);
+            }
+            if !unopened.is_empty() {
                 let mut closing = closing_books(
                     &client,
                     previous_day,
@@ -751,8 +809,8 @@ pub(crate) async fn run_backfill(config: &BackfillConfig) -> Result<BackfillSumm
             let mut trade_cursor = 0usize;
 
             if let Some(hourly_entries) = l2_by_asset.get(&asset_id) {
-                for_each_book_hour(&client, hourly_entries, |entry, bytes| {
-                    for book in decode_book_hour(entry, bytes, asset_id)? {
+                let mut apply = |books: Vec<PhoenixL2BookRow>| -> Result<()> {
+                    for book in books {
                         flush_trades_up_to(
                             state,
                             &timeline,
@@ -764,6 +822,14 @@ pub(crate) async fn run_backfill(config: &BackfillConfig) -> Result<BackfillSumm
                         state.apply_book_row(&timeline, book, &mut summary)?;
                     }
                     Ok(())
+                };
+                let mut pending = hourly_entries.clone();
+                if let Some((hour, books)) = opening_hours.remove(&asset_id) {
+                    apply(books)?;
+                    pending.retain(|entry| entry.hour != hour);
+                }
+                for_each_book_hour(&client, &pending, |entry, bytes| {
+                    apply(decode_book_hour(entry, bytes, asset_id)?)
                 })
                 .await?;
             }
@@ -849,6 +915,7 @@ pub(crate) async fn run_backfill_from_env() -> Result<()> {
         segment_duration,
         codec,
         require_verified_book,
+        staging: env::var("PHOENIX_BACKFILL_STAGING").as_deref() == Ok("1"),
     })
     .await?;
     println!(

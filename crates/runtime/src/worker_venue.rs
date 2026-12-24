@@ -28,6 +28,7 @@ pub(crate) fn offchain_shutdown_grace(secs: Option<u64>) -> Duration {
 /// reducing orders by (none yet for Crystal).
 pub fn build_worker_live_venue(
     config: &VenueConfig,
+    remaining: &[VenueConfig],
 ) -> Result<(WorkerLiveExecutionVenue, Duration, OrderSizeRules), RuntimeBuildError> {
     match config {
         VenueConfig::AftermathPerps(venue) => {
@@ -132,7 +133,7 @@ pub fn build_worker_live_venue(
             ))
         }
         VenueConfig::Phoenix(venue) => {
-            let (live, order_rules) = crate::phoenix::build_phoenix_live_venue(config)?;
+            let (live, order_rules) = crate::phoenix::build_phoenix_live_venue(config, remaining)?;
             Ok((live, crate::phoenix::phoenix_shutdown_grace(venue), order_rules))
         }
         VenueConfig::Qfex(venue) => {

@@ -13,10 +13,10 @@ Live trading on Phoenix Eternal perpetuals on Solana. The adapter signs Phoenix 
 | **Fills** | `tradeHistory` rows. Taker: by the placing transaction's signature. Maker: by side and price, to the orders whose rows show them filling. A fall in `sizeRemainingLots` no maker row covers is still a fill |
 | **Fees** | A `tradeHistory` fill's own `fee` (USD; negative for a rebate), unless the config sets `maker_fee_bps` / `taker_fee_bps`. A fill read only from a row's size is charged the configured fee, by default the market's `makerFee` / `takerFee` times the trader's fee override multiplier (`fills_report_fees: false`) |
 | **Position & margin** | Cross-margin only: subaccount `0`. Starting position from the stream's first snapshot; checked against the fills continuously |
-| **Startup** | Refuses a nonzero `subaccount_index` and an `isolatedOnly` market. Checks the market, program, and PDAs against the exchange view, cancels this market's resting orders with one confirmed `CancelAll`, refuses if orders rest in another market |
-| **Shutdown** | One `CancelAll` (`shutdown_grace_secs`: `20` s) |
+| **Startup** | Refuses a nonzero `subaccount_index` and an `isolatedOnly` market. Checks the market, program, and PDAs against the exchange view, cancels this market's resting orders with one confirmed `CancelAll`, refuses orders outside the strategy’s remaining startup sweeps |
+| **Shutdown** | Repeat market sweeps while placements are unresolved, then confirm the final `CancelAll` |
 | **Dead-man switch** | None |
-| **Reconnect & recovery** | Resubscribes, and the fresh snapshot settles every order. Each subscription numbers its messages from 0, so a snapshot older than the last slot applied is refused and the resubscribe retried. A skipped stream sequence forces a resubscribe |
+| **Reconnect & recovery** | Resubscribes and verifies outstanding orders and position through the shared recovery manager. Each subscription numbers its messages from 0, so a snapshot older than the last slot applied is refused and the resubscribe retried. A skipped stream sequence forces a resubscribe |
 | **Market data** | [Phoenix Eternal Market Data](../market-data/phoenix.md) |
 
 ::: warning Watch out
@@ -42,13 +42,13 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | **Cancel-all** | `CancelAll` names the market's orderbook, so it cancels only this instrument. Each order ends with its own `CancelAccepted` from the stream's closed rows. Every `CancelAll` lowers the compute-unit limit by a step of its own, so two cancel-alls under one blockhash (a startup and a shutdown sweep) are distinct transactions, not one signature |
 | **Local checks** | Instrument, tick grid (`InvalidPrice`), lot grid (`InvalidSize`), and post-only with IOC (`InvalidOrder`), before anything is signed |
 | **Send times** | `send_start_ts` just before `sendTransaction`, after the blockhash fetch and signing. `send_done_ts` when a node answers, which a transport error leaves unset. A cancel waiting for its order's row starts when it goes out |
-| **Landing** | Only a `confirmed` or `finalized` status decides: a `processed` status, error or not, may be on a fork that never confirms. A transaction is lost once the chain's confirmed block height passes its blockhash's last valid height and a history search still finds no confirmed status |
+| **Landing** | Only a `confirmed` or `finalized` status decides: a `processed` status, error or not, may be on a fork that never confirms. A transaction is lost once the chain's confirmed block height passes its blockhash's last valid height and a history search at or beyond that confirmed slot returns an explicit miss |
 | **Reject mapping** | Preflight or on-chain `InstructionError` codes map to reasons in `reconcile.rs`: 24577 → `PostOnlyWouldCross`; 24579, 24586, 24596 → `NoFreeSlot`; price-band codes → `InvalidPrice`; 24592 → `InvalidSize`; margin, state, and trader codes → `VenueError`; others → `Reverted`. A blockhash the node does not know is `NotSent`; a JSON-RPC `-32429` is `RateLimited`. The error's instruction index names the failing order, and the transaction's other orders are `BatchRolledBack` |
 
 ## Fills and Fees
 
-- **Maker fills:** `tradeHistory` rows with `liquidity: maker` carry no order, only a side (whether `baseQtyAfter` rose from `baseQtyBefore`) and a price. Each delta's maker rows go to its orders of that side and price: an `updated` row whose `sizeRemainingLots` fell takes the difference, and a `closed` row takes what the maker rows say filled and ends the rest as cancelled (or expired, if no cancel was asked for). A `closed` row repeats the order's last values, so its size alone cannot say whether it filled. Maker rows left over go to orders the delta has no row for (one placed and filled within it); a maker row no order can take is fatal. So opposing fills, or a partial fill and a cancel, within one 500 ms delta settle exactly.
-- **Size without a maker row:** a fall in `sizeRemainingLots` that no maker row covers is still a fill, without a fee or venue time; a maker row at that side and price in a later delta is the same fill, not a new one. An order gone from a snapshot (after a reconnect), which carries no fills, is filled if the position moved by what it had left. A snapshot with more than one order gone, or with an order gone while an IOC is in flight, cannot say which filled, so it is fatal.
+- **Maker fills:** `tradeHistory` rows with `liquidity: maker` carry no order, only a side (whether `baseQtyAfter` rose from `baseQtyBefore`) and a price. Each delta's maker rows go to its orders of that side and price: an `updated` row whose `sizeRemainingLots` fell takes the difference, and a `closed` row takes what the maker rows say filled and ends the rest as cancelled (or expired, if no cancel was asked for). A `closed` row repeats the order's last values, so its size alone cannot say whether it filled. Maker rows left over go to orders the delta has no row for (one placed and filled within it); a maker row no order can take is fatal. If multiple pending placements could own a maker fill, the worker stops. Send order cannot establish landing order.
+- **Size without a maker row:** a fall in `sizeRemainingLots` that no maker row covers is still a fill, without a fee or venue time; a maker row at that side and price in a later delta is the same fill, not a new one. An order gone from a snapshot (after a reconnect), which carries no fills, is filled if the position moved by what it had left. After a reconnect or a sequence gap, a newly visible partial limit order stops the worker if its execution price is unknown. A snapshot with more than one order gone, or with an order gone while an IOC is in flight, cannot say which filled, so it is fatal.
 - **Taker fills:** `tradeHistory` rows with `liquidity: taker`, matched by the transaction signature to its one order that can take. (`instructionIndex` counts only Phoenix instructions, not the compute budget's.) A taker row for a transaction this session did not send is fatal.
 - **Fill IDs and times:** a row's `fillId` names the fill, and a repeated one is skipped. The fill's time is the row's `timestamp` (Unix seconds), and its quantities are read as `f64`s rounded to whole lots, since the indexer prints them through `f64`.
 - **Liquidation and ADL:** a `tradeType` of `liquidation` or `adl` is fatal.
@@ -68,27 +68,36 @@ Startup, before any order:
 1. Reads `GET /v1/view/exchange`, finds the market whose symbol names `instrument` (pinned by `asset_id` if relisted), and refuses it unless it is `active` or `postOnly`. It refuses a market listed `isolatedOnly`, and a `subaccount_index` other than `0`.
 2. Checks `tick_size` against the market's tick. Checks that the listed program ID is the configured `program_id`, and that the program derives the listed spline and global-config PDAs.
 3. Derives the trader PDA (`["trader", authority, [trader_pda_index, subaccount_index]]`) and reads `GET /v1/trader/state/{authority}?traderPdaIndex=N`. It refuses if the subaccount is missing (the trader account was never registered or funded).
-4. Runs `resting_at_startup`. Orders resting in another market refuse startup. This market's orders are cancelled with one `CancelAll`, which is confirmed landed before the state is read again.
-5. Subscribes to `traderState` and takes the first snapshot's sequence and position. An order it lists is ignored only if the snapshot's slot is no later than the slot the startup `CancelAll` landed in; otherwise someone else placed it, and startup is refused.
+4. Runs `resting_at_startup`. Another market may have resting orders only if this strategy will sweep it later on the same trader, program and REST endpoint. This market's orders are cancelled with one `CancelAll`, which is confirmed landed before the state is read again.
+5. Subscribes to `traderState` and takes the first snapshot's sequence and position. The snapshot must be at least as recent as the startup sweep and show no orders for this market.
 
 Shutdown:
 
 | Event | Behavior |
 | --- | --- |
-| **Graceful shutdown** | Strategy cancels go as one `CancelAll` (`shutdown_grace_secs`: `20` s). The worker waits for transactions in flight to land or expire, so none lands after its sweep, for what of `shutdown_grace_secs` the sweep leaves. Then, if any order may still rest, it sends a `CancelAll` and waits up to 10 s (at most half the grace) for it to land, sending the same signed bytes again every 1.5 s |
-| **Fatal error** | The venue stops first, so a bot's other venues stop without waiting on it; then the same wait and a `CancelAll` whatever the worker believes rests |
+| **Graceful shutdown** | Reject queued placements and any still awaiting broadcast as `NotSent`. Track broadcasts already in flight and sweep the market while placements remain unresolved, every 1.5 s and whenever fewer placements remain. After 150 s of unresolved placements, report cleanup failure. In either case attempt a final confirmed `CancelAll` with a confirmation budget of up to 10 s, capped by `shutdown_grace_secs`. Earlier cancel-all transactions must also confirm or expire within the 150 s deadline for shutdown to succeed. |
+| **Fatal error** | Stop the venue first so the other venues can stop. Run the same cleanup even if the tracker shows no open orders. |
 | **Dead-man switch** | None: orders rest until cancelled if the process dies |
 
 ## Failures and Recovery
 
+The shared recovery manager tracks each outstanding order through the
+reconnect. The worker refuses new commands while it applies the new
+snapshot, drains buffered updates and checks the REST order sequences,
+remaining quantities and signed position. Trading resumes only after the
+manager verifies each disposition and the command queue is drained.
+A newly observed partial GTC limit order may have taken liquidity at
+several prices during the gap. Without that trade history the worker
+stops because it cannot infer the execution prices or fees.
+
 | Condition | Severity | Behavior |
 | --- | --- | --- |
-| **WS disconnect or silence (>75 s without a `traderState` message; pongs do not count)** | Recoverable | Resubscribes. The new snapshot settles every order: rows still listed rest, and orders missing are closed against the position |
+| **WS disconnect or silence (>75 s without a `traderState` message; pongs do not count)** | Recoverable | Resubscribes and verifies the surviving orders and position against REST before resuming |
 | **Stream sequence gap** | Recoverable | Resubscribes for a fresh snapshot |
 | **Stream behind a landed transaction** | Fatal after 45 s | A landed transaction's orders, IOCs included, settle 1 s after the stream reports its slot. A stream that has not reached the slot in 45 s (past the 30 s snapshot cadence) has lost the account: cancels and stops |
 | **`BlockhashNotFound` on send** | Refused | The order is `NotSent`, and the cached blockhash is dropped so the next send fetches a new one |
 | **Transport error on send** | Pending | The signature's status decides. Once the blockhash expires at confirmed height unlanded (rechecked through the node's history), the order is `NotSent` |
-| **`processed` status with an error** | Pending | Not acted on until it confirms; one that never confirms expires as `NotSent` |
+| **`processed` status with an error** | Pending | Remains unresolved until confirmation or a fresh history miss after expiry |
 | **Status unknown for 150 s** | Fatal | Cancels and stops |
 | **Unknown resting row, unexplained position, or foreign taker fill** | Fatal | Cancels and stops |
 | **Liquidation or ADL fill** | Fatal | Cancels and stops |

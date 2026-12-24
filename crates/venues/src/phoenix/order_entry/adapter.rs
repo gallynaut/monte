@@ -236,12 +236,9 @@ pub(super) enum Cancel {
 
 #[derive(Clone, Debug)]
 pub(super) struct Order {
-    pub(super) side: Side,
+    pub(super) ledger: crate::recovery::Order,
     pub(super) kind: PacketKind,
     pub(super) price_ticks: u64,
-    pub(super) size_lots: u64,
-    pub(super) filled_lots: u64,
-    pub(super) accepted: bool,
     pub(super) state: State,
     pub(super) placed_by: Option<String>,
     pub(super) cancel: Cancel,
@@ -249,18 +246,20 @@ pub(super) struct Order {
 
 impl Order {
     pub(super) fn sign(&self) -> i64 {
-        match self.side {
+        match self.ledger.side {
             Side::Buy => 1,
             Side::Sell => -1,
         }
     }
 
     pub(super) fn unfilled(&self) -> u64 {
-        self.size_lots.saturating_sub(self.filled_lots)
+        self.ledger
+            .quantity
+            .saturating_sub(self.ledger.fills.executed())
     }
 
     pub(super) fn can_make_at(&self, side: Side, ticks: u64) -> bool {
-        self.side == side
+        self.ledger.side == side
             && self.price_ticks == ticks
             && self.unfilled() > 0
             && self.kind != PacketKind::ImmediateOrCancel
@@ -273,10 +272,10 @@ impl Order {
 
     /// Whether `other` would match the same rows.
     pub(super) fn alike(&self, other: &Order) -> bool {
-        self.side == other.side
+        self.ledger.side == other.ledger.side
             && self.kind == other.kind
             && self.price_ticks == other.price_ticks
-            && self.size_lots == other.size_lots
+            && self.ledger.quantity == other.ledger.quantity
     }
 }
 
@@ -413,6 +412,12 @@ impl Tracker {
             .count()
     }
 
+    pub(super) fn pending_sweep(&self) -> bool {
+        self.txs
+            .iter()
+            .any(|tx| tx.landed.is_none() && tx.ops.iter().any(Op::is_cancel_all))
+    }
+
     /// Whether a request for `id` is still waiting to be sent.
     pub(crate) fn awaits_send(&self, id: &InternalOrderId) -> bool {
         self.orders
@@ -460,14 +465,16 @@ impl Tracker {
 
     fn insert_placing(&mut self, id: InternalOrderId, packet: &OrderPacket) {
         self.orders.insert(
-            id,
+            id.clone(),
             Order {
-                side: packet.side,
+                ledger: crate::recovery::Order::submitted_lots(
+                    id,
+                    packet.side,
+                    packet.num_base_lots,
+                    packet.kind == PacketKind::ImmediateOrCancel,
+                ),
                 kind: packet.kind,
                 price_ticks: packet.price_in_ticks,
-                size_lots: packet.num_base_lots,
-                filled_lots: 0,
-                accepted: false,
                 state: State::Placing,
                 placed_by: None,
                 cancel: Cancel::None,
@@ -504,7 +511,7 @@ impl Tracker {
                 "Phoenix order {id} is unknown"
             ))),
             Some(order) if order.state == State::Done => {
-                if order.filled_lots >= order.size_lots {
+                if order.ledger.fills.executed() >= order.ledger.quantity {
                     Some(RejectReason::OrderAlreadyFilled)
                 } else {
                     Some(RejectReason::OrderNotLive(format!(
@@ -647,7 +654,10 @@ impl Tracker {
             };
             match op {
                 Op::Place { order, .. } => {
-                    let accepted = self.orders.get(order).is_some_and(|order| order.accepted);
+                    let accepted = self
+                        .orders
+                        .get(order)
+                        .is_some_and(|order| order.ledger.venue().is_some());
                     // An acknowledged order took the row of an identical one
                     // whose transaction did land: it keeps the row and that
                     // transaction, and the twin is the one refused.
@@ -710,17 +720,15 @@ impl Tracker {
     /// over that order's transaction, and the twin is returned to refuse.
     fn adopt_twin(&mut self, id: &InternalOrderId) -> Option<InternalOrderId> {
         let order = self.orders.get(id)?;
-        if !order.accepted {
-            return None;
-        }
+        order.ledger.venue()?;
         let twin = self
             .orders
             .iter()
             .filter(|(other, twin)| {
                 *other != id
                     && twin.state == State::Placing
-                    && !twin.accepted
-                    && twin.filled_lots == 0
+                    && twin.ledger.venue().is_none()
+                    && twin.ledger.fills.executed() == 0
                     && twin.placed_by.as_deref().is_some_and(|signature| {
                         self.txs.iter().any(|tx| tx.signature == signature)
                     })
@@ -744,6 +752,13 @@ impl Tracker {
         }
         self.orders.get_mut(id).expect("checked above").placed_by = signature;
         Some(twin)
+    }
+
+    pub(super) fn landed_after(&self, signature: Option<&str>, slot: u64) -> bool {
+        self.txs.iter().any(|tx| {
+            Some(tx.signature.as_str()) == signature
+                && tx.landed.is_some_and(|(landed, _)| landed > slot)
+        })
     }
 
     /// Whether `signature`'s transaction landed at or before `slot`.
@@ -772,7 +787,7 @@ impl Tracker {
         };
         self.orders.iter().any(|(other, twin)| {
             other != id
-                && twin.accepted
+                && twin.ledger.venue().is_some()
                 && twin.alike(order)
                 && twin.placed_by.as_deref().is_some_and(|signature| {
                     self.txs

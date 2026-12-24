@@ -8,6 +8,8 @@
 //! Only a confirmed status decides: a `processed` one, error or not, may be
 //! on a fork that never confirms.
 
+mod recovery;
+
 use super::adapter::{CancelAdmit, Fault, Op, SentTx, Tracker};
 use super::instructions::{MAX_CANCEL_IDS, MarketAccounts, PacketKind};
 use super::multi_limit_order::{CondensedOrder, MultipleOrderPacket};
@@ -68,6 +70,10 @@ const STATUS_CHUNK: usize = 256;
 const SWEEP_NONCES: u32 = 1_024;
 /// How often the background poller refreshes `getRecentPrioritizationFees`.
 const PRIORITY_FEE_REFRESH: Duration = Duration::from_secs(2);
+
+fn shutdown_reason() -> RejectReason {
+    RejectReason::NotSent("Phoenix order entry is shutting down".into())
+}
 
 /// What a send came to.
 pub(crate) enum SendOutcome {
@@ -312,11 +318,17 @@ impl TxSender {
     /// Sign `ops` under the cached blockhash. A transaction holding a
     /// cancel-all gets a compute-unit limit of its own, so every cancel-all
     /// signs to a new signature.
-    async fn sign(&self, ops: &[Op]) -> Result<(Transaction, SentTx), RejectReason> {
+    async fn sign(
+        &self,
+        ops: &[Op],
+        check: impl Fn() -> Result<(), RejectReason>,
+    ) -> Result<(Transaction, SentTx), RejectReason> {
+        check()?;
         let info =
             self.blockhash.get(&self.rpc).await.map_err(|error| {
                 RejectReason::NotSent(format!("cannot fetch a blockhash: {error}"))
             })?;
+        check()?;
         let nonce = if ops.iter().any(Op::is_cancel_all) {
             self.sweeps.fetch_add(1, Ordering::Relaxed) % SWEEP_NONCES + 1
         } else {
@@ -338,6 +350,7 @@ impl TxSender {
             0,
             coalesced,
         );
+        check()?;
         Ok((tx, sent))
     }
 
@@ -391,8 +404,8 @@ impl TxSender {
         }
     }
 
-    pub(crate) async fn send(&self, ops: &[Op]) -> SendOutcome {
-        let (tx, sent) = match self.sign(ops).await {
+    async fn send(&self, ops: &[Op], check: impl Fn() -> Result<(), RejectReason>) -> SendOutcome {
+        let (tx, sent) = match self.sign(ops, check).await {
             Ok(signed) => signed,
             Err(reason) => {
                 return SendOutcome::Refused {
@@ -426,8 +439,19 @@ impl TxSender {
     /// Returns the slot it landed in.
     pub(crate) async fn cancel_all_and_confirm(&self, limit: Duration) -> Result<u64, String> {
         let deadline = Instant::now() + limit;
+        within(limit, "Phoenix cancel-all", self.sweep_until(deadline)).await
+    }
+
+    async fn sweep_until(&self, deadline: Instant) -> Result<u64, String> {
         loop {
-            let refused = match self.sign(&[Op::CancelAll { orders: vec![] }]).await {
+            // A history miss can prove expiry immediately on every attempt.
+            if Instant::now() >= deadline {
+                return Err("timed out waiting for Phoenix cancel-all".into());
+            }
+            let refused = match self
+                .sign(&[Op::CancelAll { orders: vec![] }], || Ok(()))
+                .await
+            {
                 Ok((tx, sent)) => match self.broadcast(&tx, &sent).await {
                     Broadcast::Accepted { .. } => {
                         match self.wait_landed(&tx, &sent, deadline).await? {
@@ -446,6 +470,25 @@ impl TxSender {
                 return Err(format!("Phoenix cancel-all refused: {refused:?}"));
             }
             sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    // Only an explicit miss from a sufficiently recent node proves expiry.
+    // A processed signature can still confirm, even after blockhash expiry.
+    async fn expiry_status(
+        &self,
+        signature: Signature,
+        slot: u64,
+    ) -> Option<Option<SignatureStatus>> {
+        let (context, statuses) = self
+            .rpc
+            .signature_statuses_at(&[signature], true)
+            .await
+            .ok()?;
+        match statuses.into_iter().next()? {
+            Some(status) if landed(&status) => Some(Some(status)),
+            None if context >= slot => Some(None),
+            _ => None,
         }
     }
 
@@ -468,18 +511,17 @@ impl TxSender {
             {
                 return Ok(Some((status.slot, status.err)));
             }
-            if let Ok(height) = self.rpc.get_block_height(Commitment::Confirmed).await
+            if let Ok((height, slot)) = self.rpc.confirmed_height_and_slot().await
                 && height > sent.last_valid_block_height
             {
                 // Once more, through the node's history, before calling it lost.
-                if let Ok(statuses) = self.rpc.get_signature_statuses(&[signature], true).await {
-                    return Ok(match statuses.into_iter().next().flatten() {
-                        Some(status) if landed(&status) => Some((status.slot, status.err)),
-                        _ => {
-                            self.blockhash.invalidate_if(sent.blockhash);
-                            None
-                        }
-                    });
+                match self.expiry_status(signature, slot).await {
+                    Some(Some(status)) => return Ok(Some((status.slot, status.err))),
+                    Some(None) => {
+                        self.blockhash.invalidate_if(sent.blockhash);
+                        return Ok(None);
+                    }
+                    None => {}
                 }
             }
             if Instant::now() >= deadline {
@@ -552,7 +594,9 @@ pub(crate) async fn open_socket(
 }
 
 pub(crate) struct Session {
-    pub sender: TxSender,
+    pub http: reqwest::Client,
+    pub rest_url: String,
+    pub sender: Arc<TxSender>,
     pub tracker: Tracker,
     pub commands: mpsc::Receiver<WorkerCommand>,
     pub output: WorkerOutput,
@@ -642,7 +686,7 @@ impl Session {
                     }
                 }
                 _ = poll.tick() => {
-                    if let Err(end) = self.poll().await {
+                    if let Err(end) = self.poll(None).await {
                         return end;
                     }
                 }
@@ -670,6 +714,9 @@ impl Session {
         for command in &commands {
             self.untimed.take(command);
             match command {
+                WorkerCommand::Submit(_) if self.commands.is_closed() => {
+                    events.extend(command.rejected(now, shutdown_reason()));
+                }
                 WorkerCommand::Submit(request) => match self.tracker.admit_submit(request, now) {
                     Ok(op) => ops.push(op),
                     Err(answer) => events.extend(answer),
@@ -715,7 +762,17 @@ impl Session {
             .iter()
             .flat_map(|op| op.timed_ids().into_iter().cloned())
             .collect();
-        match self.sender.send(&ops).await {
+        // Shutdown can start during an earlier batch or a blockhash fetch.
+        // Once broadcast starts, always track its outcome for the final sweep.
+        let placing = ops.iter().any(|op| op.placed().is_some());
+        let check = || {
+            if placing && self.commands.is_closed() {
+                Err(shutdown_reason())
+            } else {
+                Ok(())
+            }
+        };
+        match self.sender.send(&ops, check).await {
             SendOutcome::Sent {
                 tx,
                 started,
@@ -783,10 +840,10 @@ impl Session {
         }
     }
 
-    async fn poll(&mut self) -> Result<(), SessionEnd> {
+    async fn poll(&mut self, recovery_deadline: Option<Instant>) -> Result<(), SessionEnd> {
         let unlanded = self.tracker.unlanded();
         if !unlanded.is_empty() {
-            self.poll_statuses(unlanded).await;
+            self.poll_statuses(unlanded, recovery_deadline).await?;
             if let Some((signature, _)) = self
                 .sent_at
                 .iter()
@@ -807,7 +864,11 @@ impl Session {
         Ok(())
     }
 
-    async fn poll_statuses(&mut self, unlanded: Vec<(String, [u8; 32], u64)>) {
+    async fn poll_statuses(
+        &mut self,
+        unlanded: Vec<(String, [u8; 32], u64)>,
+        deadline: Option<Instant>,
+    ) -> Result<(), SessionEnd> {
         let mut unconfirmed = Vec::new();
         for chunk in unlanded.chunks(STATUS_CHUNK) {
             let Ok(signatures) = chunk
@@ -815,15 +876,17 @@ impl Session {
                 .map(|(signature, _, _)| parse_signature(signature))
                 .collect::<Result<Vec<_>, _>>()
             else {
-                return;
+                return Ok(());
             };
             self.untimed
                 .polling(chunk, now_timestamp_ns(), &self.output);
-            let statuses = match self
-                .sender
-                .rpc
-                .get_signature_statuses(&signatures, false)
-                .await
+            let statuses = match recovery::read(
+                deadline,
+                &mut self.commands,
+                &self.output,
+                self.sender.rpc.get_signature_statuses(&signatures, false),
+            )
+            .await?
             {
                 Ok(statuses) => statuses,
                 Err(error) => {
@@ -839,17 +902,19 @@ impl Session {
             }
         }
         if unconfirmed.is_empty() {
-            return;
+            return Ok(());
         }
         // Past its last valid height at confirmed commitment, an unconfirmed
         // transaction can no longer land.
-        let Ok(height) = self
-            .sender
-            .rpc
-            .get_block_height(Commitment::Confirmed)
-            .await
+        let Ok((height, slot)) = recovery::read(
+            deadline,
+            &mut self.commands,
+            &self.output,
+            self.sender.rpc.confirmed_height_and_slot(),
+        )
+        .await?
         else {
-            return;
+            return Ok(());
         };
         for (signature, blockhash, last_valid) in unconfirmed {
             if height <= last_valid {
@@ -859,29 +924,30 @@ impl Session {
             let Ok(parsed) = parse_signature(&signature) else {
                 continue;
             };
-            match self
-                .sender
-                .rpc
-                .get_signature_statuses(&[parsed], true)
-                .await
+            match recovery::read(
+                deadline,
+                &mut self.commands,
+                &self.output,
+                self.sender.expiry_status(parsed, slot),
+            )
+            .await?
             {
-                Ok(statuses) => match statuses.into_iter().next().flatten() {
-                    Some(status) if landed(&status) => self.on_status(&signature, &status),
-                    _ => {
-                        self.sender.blockhash.invalidate_if(blockhash);
-                        self.sent_at.remove(&signature);
-                        let reason = RejectReason::NotSent(format!(
-                            "Phoenix transaction {signature} expired without landing"
-                        ));
-                        let events =
-                            self.tracker
-                                .not_landed(&signature, reason, now_timestamp_ns());
-                        self.output.emit_all(events);
-                    }
-                },
-                Err(error) => eprintln!("Phoenix status check failed: {error}"),
+                Some(Some(status)) => self.on_status(&signature, &status),
+                Some(None) => {
+                    self.sender.blockhash.invalidate_if(blockhash);
+                    self.sent_at.remove(&signature);
+                    let reason = RejectReason::NotSent(format!(
+                        "Phoenix transaction {signature} expired without landing"
+                    ));
+                    let events = self
+                        .tracker
+                        .not_landed(&signature, reason, now_timestamp_ns());
+                    self.output.emit_all(events);
+                }
+                None => {}
             }
         }
+        Ok(())
     }
 
     /// A confirmed status: the transaction failed, or landed.
@@ -896,85 +962,84 @@ impl Session {
         }
     }
 
-    async fn reconnect(&mut self) -> Result<(), Interrupt> {
-        let deadline = Instant::now() + self.limits.reconnect;
-        let ws_url = self.ws_url.clone();
-        let authority = self.authority.clone();
-        let index = self.trader_pda_index;
-        let seen = self.tracker.cursor();
-        let opened = retry_until_or_shutdown(
-            deadline,
-            "Phoenix reconnect",
-            &mut self.commands,
-            &self.output,
-            VENUE,
-            async || {
-                let (socket, snapshot) = open_socket(&ws_url, &authority, index).await?;
-                // A new subscription's sequence starts over, so only the slot
-                // and its index say whether its snapshot is older than what
-                // was applied.
-                if snapshot.cursor() < seen {
-                    return Err(format!(
-                        "the Phoenix snapshot is at slot (and index) {:?}, behind {seen:?} \
-                         already applied",
-                        snapshot.cursor()
-                    ));
-                }
-                Ok((socket, snapshot))
-            },
-        )
-        .await
-        .ok_or(Interrupt::Shutdown)?;
-        let (socket, snapshot) = opened.map_err(Interrupt::Lost)?;
-        self.socket = Some(socket);
-        // Each subscription numbers its messages from 0, its snapshot's.
-        self.tracker.sequence = None;
-        self.apply(&snapshot).map_err(|end| match end {
-            SessionEnd::Fatal { error, .. } => Interrupt::Failed(error),
-            SessionEnd::Disconnected(reason) => Interrupt::Lost(reason),
-            SessionEnd::Shutdown => Interrupt::Shutdown,
-        })
-    }
-
-    /// Sweep promptly, then again after any outstanding placements resolve.
-    /// Grace expiring does not invalidate a signed transaction. The worker
-    /// remains responsible until confirmation or verified blockhash expiry.
+    /// Keep sweeping while unresolved placements can still reach the
+    /// market. The shared sweep clock keeps a slow status read in flight.
     async fn shutdown_cancel(&mut self, always: bool) {
-        let cancel_limit = SHUTDOWN_CANCEL_LIMIT.min(self.shutdown_grace);
-        let needs_sweep =
-            always || self.tracker.has_live_orders() || self.tracker.pending_placements() > 0;
-        let unlanded = self.tracker.unlanded();
-        if !unlanded.is_empty() {
-            self.poll_statuses(unlanded).await;
-        }
-        let mut pending = self.tracker.pending_placements();
-        if !needs_sweep {
+        if !always
+            && !self.tracker.has_live_orders()
+            && self.tracker.pending_placements() == 0
+            && !self.tracker.pending_sweep()
+        {
             return;
         }
-        loop {
-            let sweep = self.sender.cancel_all_and_confirm(cancel_limit).await;
-            if pending == 0 {
-                if let Err(error) = sweep {
-                    let error = format!("Phoenix shutdown cancel-all failed: {error}");
-                    eprintln!("{error}");
-                    self.output.cleanup_failed(ExecutionError::new(error));
-                }
-                return;
-            }
-            if let Err(error) = sweep {
-                eprintln!("Phoenix interim shutdown cancel-all failed: {error}");
-            }
-            // Re-sweep on each reduction, so a second slow placement cannot
-            // leave the first resting until its own blockhash expires.
-            loop {
-                sleep(STATUS_POLL).await;
-                self.poll_statuses(self.tracker.unlanded()).await;
-                let remaining = self.tracker.pending_placements();
-                if remaining < pending {
-                    pending = remaining;
-                    break;
+        let sender = Arc::clone(&self.sender);
+        let deadline = Instant::now() + TX_RESOLVE_LIMIT;
+        let outstanding = self.tracker.unlanded();
+        if !outstanding.is_empty() {
+            // Avoid a redundant sweep for already confirmed placements,
+            // without delaying cancellation behind an unhealthy node.
+            let _ = tokio::time::timeout(STATUS_POLL, self.poll_statuses(outstanding, None)).await;
+        }
+        let mut sweeps = Vec::new();
+        let mut interim = async || {
+            match sender
+                .send(&[Op::CancelAll { orders: vec![] }], || Ok(()))
+                .await
+            {
+                SendOutcome::Sent { tx, .. } => sweeps.push(tx),
+                SendOutcome::Refused { reason, .. } => {
+                    eprintln!("Phoenix interim shutdown cancel-all failed: {reason:?}")
                 }
             }
+            Ok::<(), ()>(())
+        };
+        while self.tracker.pending_placements() > 0 {
+            let pending = self.tracker.pending_placements();
+            let settle = async {
+                let _ = interim().await;
+                let mut schedule = crate::recovery::driver::SweepSchedule::new(REBROADCAST);
+                let _ = schedule
+                    .during(
+                        async {
+                            while self.tracker.pending_placements() == pending {
+                                sleep(STATUS_POLL).await;
+                                let _ = self.poll_statuses(self.tracker.unlanded(), None).await;
+                            }
+                        },
+                        &mut interim,
+                    )
+                    .await;
+            };
+            if tokio::time::timeout_at(deadline, settle).await.is_err() {
+                self.output.cleanup_failed(ExecutionError::new(format!(
+                    "Phoenix shutdown cannot verify {pending} outstanding placement transactions"
+                )));
+                break;
+            }
+        }
+        let cancel_limit = SHUTDOWN_CANCEL_LIMIT.min(self.shutdown_grace);
+        if let Err(error) = sender.cancel_all_and_confirm(cancel_limit).await {
+            let error = format!("Phoenix shutdown cancel-all failed: {error}");
+            eprintln!("{error}");
+            self.output.cleanup_failed(ExecutionError::new(error));
+        }
+        // Landing the final sweep does not order it after older signatures.
+        // A still-valid cancel-all could cancel the next session's orders.
+        for tx in sweeps {
+            self.tracker.sent(tx);
+        }
+        let settle = async {
+            while self.tracker.pending_sweep() {
+                let _ = self.poll_statuses(self.tracker.unlanded(), None).await;
+                if self.tracker.pending_sweep() {
+                    sleep(STATUS_POLL).await;
+                }
+            }
+        };
+        if tokio::time::timeout_at(deadline, settle).await.is_err() {
+            self.output.cleanup_failed(ExecutionError::new(
+                "Phoenix shutdown cannot verify outstanding cancel-all transactions",
+            ));
         }
     }
 

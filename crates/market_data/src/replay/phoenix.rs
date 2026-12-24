@@ -1,7 +1,7 @@
 use super::continuation::ReplayContinuation;
 use super::level_archive::{LevelArchive, load_venue_events_packets};
 use crate::level_events::ArchivedTradeSide;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use monte_core::{InstrumentId, Timestamp};
 use monte_engine::MarketDataPacket;
 use std::path::Path;
@@ -46,4 +46,27 @@ impl PhoenixHistoricalSource {
             profile,
         )
     }
+}
+
+pub(super) fn definition(path: &Path) -> Result<monte_venues::phoenix::MarketDefinition> {
+    let raw = crate::avro_decode::read_header_metadata(
+        path,
+        super::recorded_markets::MARKET_DEFINITION_KEY,
+    )?
+    .with_context(|| format!("missing Phoenix market definition in {}", path.display()))?;
+    Ok(serde_json::from_slice(&raw)?)
+}
+
+/// A new listing may not have an opening image yet. Only its own
+/// snapshots can initialize its book, even if the previous listing was
+/// trading under the same symbol a few seconds ago.
+pub(super) fn opening_asset(root: &Path, start: i64, end: i64) -> Result<Option<u32>> {
+    for path in crate::avro_files::discover_avro_files(root, start, end)? {
+        let window = crate::avro_files::parse_avro_file_name(&path)
+            .context("invalid Phoenix segment name")?;
+        if window.start_ns < end && window.stop_ns.is_none_or(|stop| stop > start) {
+            return Ok(Some(definition(&path)?.asset_id));
+        }
+    }
+    Ok(None)
 }
